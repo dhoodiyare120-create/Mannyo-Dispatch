@@ -65,7 +65,33 @@ CREATE TABLE IF NOT EXISTS stops (
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','picked_up','failed')),
   FOREIGN KEY(route_id) REFERENCES routes(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS driver_locations (
+  route_id INTEGER PRIMARY KEY,
+  driver_id INTEGER,
+  lat REAL NOT NULL,
+  lng REAL NOT NULL,
+  accuracy REAL,
+  updated_at TEXT DEFAULT (datetime('now'))
+);
 `);
+
+// v1.2.0: customer tracking codes (public, e.g. MNY-K7Q2X9) + live driver locations.
+// Runs on every startup so older databases pick the new column up too.
+function genTrackingCode() {
+  const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) code += chars[crypto.randomInt(chars.length)];
+  return 'MNY-' + code;
+}
+try { db.exec('ALTER TABLE routes ADD COLUMN tracking_code TEXT'); } catch { /* already exists */ }
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_routes_tracking_code ON routes(tracking_code)'); } catch { /* already exists */ }
+for (const r of db.prepare('SELECT id FROM routes WHERE tracking_code IS NULL').all()) {
+  let code = genTrackingCode(), done = false;
+  for (let attempt = 0; attempt < 5 && !done; attempt++) {
+    try { db.prepare('UPDATE routes SET tracking_code = ? WHERE id = ?').run(code, r.id); done = true; }
+    catch { code = genTrackingCode(); }
+  }
+}
 
 const app = express();
 app.use(express.json());
@@ -138,7 +164,7 @@ function routeWithStops(route) {
 }
 
 // ---------- auth ----------
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'mannyo-dispatch', version: '1.0.0' }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'mannyo-dispatch', version: '1.2.0' }));
 app.get('/api/auth/setup-needed', (req, res) => {
   const n = db.prepare("SELECT COUNT(*) c FROM users WHERE role='owner'").get().c;
   res.json({ setupNeeded: n === 0 });
@@ -216,10 +242,16 @@ app.post('/api/routes', auth, ownerOnly, (req, res) => {
   const { client, pickup, area, date, pay_basis, client_rate, driver_rate, other_cost, miles, driver_id } = req.body || {};
   if (!client || !pickup) return res.status(400).json({ error: 'Client and pickup are required' });
   if (!['per_stop','per_mile','flat'].includes(pay_basis)) return res.status(400).json({ error: 'pay_basis must be per_stop, per_mile or flat' });
-  const info = db.prepare(`INSERT INTO routes (client,pickup,area,date,pay_basis,client_rate,driver_rate,other_cost,miles,driver_id,status)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(client, pickup, area || '', date || new Date().toISOString().slice(0,10),
-    pay_basis, Number(client_rate)||0, Number(driver_rate)||0, Number(other_cost)||0, Number(miles)||0,
-    driver_id || null, driver_id ? 'out' : 'needs-driver');
+  let info = null, code = genTrackingCode();
+  for (let attempt = 0; attempt < 5 && !info; attempt++) {
+    try {
+      info = db.prepare(`INSERT INTO routes (client,pickup,area,date,pay_basis,client_rate,driver_rate,other_cost,miles,driver_id,status,tracking_code)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(client, pickup, area || '', date || new Date().toISOString().slice(0,10),
+        pay_basis, Number(client_rate)||0, Number(driver_rate)||0, Number(other_cost)||0, Number(miles)||0,
+        driver_id || null, driver_id ? 'out' : 'needs-driver', code);
+    } catch (e) { code = genTrackingCode(); }
+  }
+  if (!info) return res.status(500).json({ error: 'Could not create route — please try again' });
   res.status(201).json({ route: routeWithStops(db.prepare('SELECT * FROM routes WHERE id = ?').get(info.lastInsertRowid)) });
 });
 app.get('/api/routes/:id', auth, (req, res) => {
@@ -268,6 +300,40 @@ app.patch('/api/stops/:id', auth, (req, res) => {
   vals.push(req.params.id);
   db.prepare(`UPDATE stops SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
   res.json({ stop: db.prepare('SELECT * FROM stops WHERE id = ?').get(req.params.id) });
+});
+
+// ---------- live tracking (v1.2.0) ----------
+// Driver phones post their position while a route is out. The public
+// /api/track/:code endpoint shows ONLY what a customer needs — status,
+// stops and the driver's live position. No pay figures, no driver identity.
+app.post('/api/routes/:id/location', auth, (req, res) => {
+  const route = db.prepare('SELECT * FROM routes WHERE id = ?').get(req.params.id);
+  if (!route) return res.status(404).json({ error: 'Route not found' });
+  if (req.user.role === 'driver' && route.driver_id !== req.user.driver_id) return res.status(403).json({ error: 'Not your route' });
+  const { lat, lng, accuracy } = req.body || {};
+  const la = Number(lat), ln = Number(lng);
+  if (!Number.isFinite(la) || !Number.isFinite(ln) || la < -90 || la > 90 || ln < -180 || ln > 180)
+    return res.status(400).json({ error: 'Valid lat and lng are required' });
+  db.prepare(`INSERT INTO driver_locations (route_id, driver_id, lat, lng, accuracy, updated_at)
+    VALUES (?,?,?,?,?,datetime('now'))
+    ON CONFLICT(route_id) DO UPDATE SET driver_id=excluded.driver_id, lat=excluded.lat, lng=excluded.lng, accuracy=excluded.accuracy, updated_at=datetime('now')`)
+    .run(route.id, req.user.role === 'driver' ? req.user.driver_id : route.driver_id, la, ln, accuracy != null ? Number(accuracy) : null);
+  res.json({ ok: true });
+});
+app.get('/api/routes/:id/location', auth, (req, res) => {
+  const route = db.prepare('SELECT * FROM routes WHERE id = ?').get(req.params.id);
+  if (!route) return res.status(404).json({ error: 'Route not found' });
+  if (req.user.role === 'driver' && route.driver_id !== req.user.driver_id) return res.status(403).json({ error: 'Not your route' });
+  const loc = db.prepare('SELECT * FROM driver_locations WHERE route_id = ?').get(route.id);
+  res.json({ location: loc || null });
+});
+app.get('/api/track/:code', (req, res) => {
+  const code = String(req.params.code || '').toUpperCase().trim();
+  const route = db.prepare('SELECT * FROM routes WHERE tracking_code = ?').get(code);
+  if (!route) return res.status(404).json({ error: 'No delivery found for that tracking code' });
+  const stops = db.prepare('SELECT seq, address, status FROM stops WHERE route_id = ? ORDER BY seq, id').all(route.id);
+  const loc = db.prepare('SELECT lat, lng, accuracy, updated_at FROM driver_locations WHERE route_id = ?').get(route.id);
+  res.json({ tracking_code: route.tracking_code, client: route.client, pickup: route.pickup, area: route.area, date: route.date, status: route.status, stops, location: loc || null });
 });
 
 // ---------- pay ----------

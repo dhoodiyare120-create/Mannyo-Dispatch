@@ -26,6 +26,12 @@ The owner and drivers log in from any computer or phone with a web browser.
 - **Pay** — totals owed per driver, plus a pricing calculator.
 - **API** — REST API with JWT auth (see below). All endpoints except login/setup require a token.
 
+## Live tracking (v1.2.0)
+
+- **Driver phone:** on an assigned route that is "out", the driver taps **Start sharing my location**. Their phone sends its GPS position every 15 seconds (or when it moves) while the page is open. It stops when they tap stop or log out. Location sharing needs the phone's permission and works on HTTPS (Render) or localhost.
+- **Owner:** open the route to see the driver's live position, last-update time and a map link. It refreshes every 20 seconds while the route is open. The route also shows its customer tracking code and a copyable tracking link.
+- **Customer:** every route gets a tracking code like `MNY-K7Q2X9`. Share the link `https://<your-app>/track.html?code=MNY-K7Q2X9` — the customer opens it with no login and sees the delivery status, stops and the driver's live position on a map. The public page never shows pay figures or driver details.
+
 ## Run locally
 
 Requires Node.js 22 or newer (the app uses Node's built-in SQLite — no native build step).
@@ -122,6 +128,7 @@ rates as whole-route totals. MANNYO keeps = client − driver − other.
 
 - `server.js` — Express API + static frontend server + SQLite setup (Node built-in `node:sqlite`)
 - `public/index.html`, `public/app.js`, `public/styles.css` — the web app
+- `public/track.html` — public customer tracking page (no login, map + live driver position)
 - `package.json` — dependencies and `npm start`
 - `.env.example` — settings to copy to `.env` (JWT_SECRET, PORT)
 - `Dockerfile` — container build
