@@ -32,6 +32,17 @@ The owner and drivers log in from any computer or phone with a web browser.
 - **Owner:** open the route to see the driver's live position, last-update time and a map link. It refreshes every 20 seconds while the route is open. The route also shows its customer tracking code and a copyable tracking link.
 - **Customer:** every route gets a tracking code like `MNY-K7Q2X9`. Share the link `https://<your-app>/track.html?code=MNY-K7Q2X9` — the customer opens it with no login and sees the delivery status, stops and the driver's live position on a map. The public page never shows pay figures or driver details.
 
+## Installable iPhone app (v1.3.0)
+
+The dispatch app is a web app that installs on an iPhone home screen and opens full-screen like a native app — no App Store needed:
+
+- `public/manifest.json` — app name, navy theme, standalone display.
+- `public/icon-180.png` / `icon-192.png` / `icon-512.png` / `icon-maskable-512.png` — MANNYO logo on navy, built from `logo-white.png`.
+- `public/sw.js` — service worker caching the app shell (pages, scripts, styles, logo) so the installed app opens fast; API calls always go to the network, never a stale copy.
+- `index.html` and `track.html` carry the manifest link and iOS meta tags (`apple-mobile-web-app-capable`, `apple-touch-icon`).
+
+**Install on iPhone:** open the live app URL in Safari → tap Share → **Add to Home Screen** → Add. The MANNYO icon appears on the home screen; tapping it opens the app full-screen, signed in as before. Drivers install the same link; customers can install the tracking page the same way. A real App Store listing would need an Apple Developer account ($99/yr) and a Mac/Xcode build — this installable version is the practical path first.
+
 ## Run locally
 
 Requires Node.js 22 or newer (the app uses Node's built-in SQLite — no native build step).

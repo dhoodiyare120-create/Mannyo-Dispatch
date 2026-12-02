@@ -164,7 +164,7 @@ function routeWithStops(route) {
 }
 
 // ---------- auth ----------
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'mannyo-dispatch', version: '1.2.0' }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'mannyo-dispatch', version: '1.3.0' }));
 app.get('/api/auth/setup-needed', (req, res) => {
   const n = db.prepare("SELECT COUNT(*) c FROM users WHERE role='owner'").get().c;
   res.json({ setupNeeded: n === 0 });
