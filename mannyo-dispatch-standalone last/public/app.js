@@ -296,3 +296,11 @@ $('#calcBtn').addEventListener('click', async () => {
 });
 
 init();
+
+// Installable iPhone app (v1.3.0): register the service worker so the app
+// can be added to the home screen and open fast. Harmless if unsupported.
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  });
+}
