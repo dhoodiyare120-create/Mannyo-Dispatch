@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Track your delivery — MANNYO Logistics</title>
+<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  .track-wrap { max-width: 720px; margin: 0 auto; padding: 16px; }
+  .track-wrap header { text-align: center; margin-bottom: 12px; }
+  .track-wrap header img { height: 56px; }
+  #map { height: 320px; border-radius: 12px; margin: 12px 0; }
+  .track-form { display: flex; gap: 8px; }
+  .track-form input { flex: 1; }
+  .status-big { font-size: 1.25em; font-weight: bold; }
+  .stop-line { padding: 6px 0; border-bottom: 1px solid #eee; }
+  .muted { color: #666; font-size: 0.9em; }
+</style>
+</head>
+<body>
+<div class="track-wrap">
+  <header>
+    <img src="logo.png" alt="MANNYO">
+    <h1>Track your delivery</h1>
+    <p class="muted">MANNYO Logistics and Hospitality, LLC — Twin Cities, MN</p>
+  </header>
+
+  <form id="trackForm" class="track-form">
+    <input id="codeInput" type="text" placeholder="Tracking code, e.g. MNY-K7Q2X9" autocomplete="off" required>
+    <button type="submit">Track</button>
+  </form>
+  <p id="trackError" class="error"></p>
+
+  <div id="result" class="hidden">
+    <div class="card">
+      <p class="status-big" id="rStatus"></p>
+      <p><b id="rClient"></b> — <span id="rPickup"></span></p>
+      <p class="muted"><span id="rArea"></span> · <span id="rDate"></span> · Code <b id="rCode"></b></p>
+      <div id="map"></div>
+      <p id="rLoc" class="muted"></p>
+      <p><a id="rMapsLink" href="#" target="_blank" rel="noopener">Open driver position in Google Maps ↗</a></p>
+    </div>
+    <div class="card">
+      <h3>Stops</h3>
+      <div id="rStops"></div>
+    </div>
+    <p class="muted">Live tracking updates every 20 seconds while this page is open. The map shows your driver's live position for this delivery only.</p>
+  </div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let currentCode = '';
+let map = null, marker = null, refreshTimer = null;
+
+const STATUS_TEXT = { 'needs-driver': 'Finding a driver…', 'out': 'Out for delivery', 'completed': 'Delivered ✓' };
+
+async function loadTrack(code) {
+  code = code.toUpperCase().trim();
+  if (!code) return;
+  currentCode = code;
+  $('#trackError').textContent = '';
+  try {
+    const r = await fetch('/api/track/' + encodeURIComponent(code));
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'Not found');
+    $('#result').classList.remove('hidden');
+    $('#rStatus').textContent = STATUS_TEXT[data.status] || data.status;
+    $('#rClient').textContent = data.client;
+    $('#rPickup').textContent = data.pickup;
+    $('#rArea').textContent = data.area || '';
+    $('#rDate').textContent = data.date || '';
+    $('#rCode').textContent = data.tracking_code;
+    $('#rStops').innerHTML = data.stops.length ? data.stops.map((s) => {
+      const icon = s.status === 'delivered' ? '✓' : s.status === 'picked_up' ? '📦' : s.status === 'failed' ? '✕' : '○';
+      return `<div class="stop-line">${icon} <b>#${s.seq} ${esc(s.address)}</b> — ${esc(s.status)}</div>`;
+    }).join('') : '<p>No stops listed yet.</p>';
+    updateMap(data.location);
+    if (refreshTimer) clearInterval(refreshTimer);
+    refreshTimer = setInterval(() => loadTrack(currentCode), 20000);
+  } catch (e) {
+    $('#result').classList.add('hidden');
+    $('#trackError').textContent = e.message === 'No delivery found for that tracking code'
+      ? 'No delivery found for that code — check the code and try again.'
+      : e.message;
+  }
+}
+function updateMap(loc) {
+  if (!window.L) { $('#rLoc').textContent = 'Map could not load — use the Google Maps link below.'; return; }
+  if (!map) {
+    map = L.map('map').setView([44.9778, -93.2650], 12);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+  }
+  if (!loc) {
+    $('#rLoc').textContent = 'Driver has not started sharing a live location yet.';
+    $('#rMapsLink').style.display = 'none';
+    return;
+  }
+  const when = new Date(String(loc.updated_at).replace(' ', 'T') + 'Z');
+  const secs = Math.max(0, Math.round((Date.now() - when.getTime()) / 1000));
+  $('#rLoc').textContent = `Driver's live position — updated ${secs}s ago` + (loc.accuracy ? ` · accuracy ±${Math.round(loc.accuracy)} m` : '');
+  const link = $('#rMapsLink');
+  link.style.display = '';
+  link.href = 'https://www.google.com/maps/search/?api=1&query=' + loc.lat + ',' + loc.lng;
+  if (!marker) marker = L.marker([loc.lat, loc.lng]).addTo(map).bindPopup('Your driver');
+  else marker.setLatLng([loc.lat, loc.lng]);
+  map.setView([loc.lat, loc.lng], 14);
+}
+$('#trackForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const code = $('#codeInput').value.trim();
+  history.replaceState(null, '', code ? '/track.html?code=' + encodeURIComponent(code.toUpperCase()) : '/track.html');
+  loadTrack(code);
+});
+const initial = new URLSearchParams(location.search).get('code') || '';
+if (initial) { $('#codeInput').value = initial.toUpperCase(); loadTrack(initial); }
+</script>
+</body>
+</html>

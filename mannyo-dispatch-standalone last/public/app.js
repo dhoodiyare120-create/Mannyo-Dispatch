@@ -4,6 +4,13 @@ let me = null;
 let drivers = [];
 let routes = [];
 
+// Live tracking (v1.2.0): driver phone GPS sharing + owner live-location refresh.
+let sharingWatchId = null;
+let sharingRouteId = null;
+let lastSentAt = 0;
+let lastSentPos = null;
+let liveLocTimer = null;
+
 async function api(path, method = 'GET', body) {
   const r = await fetch(path, {
     method,
@@ -63,6 +70,7 @@ function showApp() {
   loadAll();
 }
 function switchTab(tab) {
+  if (liveLocTimer) { clearInterval(liveLocTimer); liveLocTimer = null; }
   document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('active', x.dataset.tab === tab));
   document.querySelectorAll('#sideNav button[data-tab]').forEach((x) => x.classList.toggle('active', x.dataset.tab === tab));
   document.querySelectorAll('.tab').forEach((t) => t.classList.add('hidden'));
@@ -110,7 +118,7 @@ function routeCard(r) {
     <div class="route-ico ${isDone ? 'done' : 'warn'}">${isDone ? '✓' : '📦'}</div>
     <div class="route-body">
       <div class="route-title">${esc(r.client)} — ${esc(r.pickup)}</div>
-      <div class="route-sub">${esc(r.area || '')} · ${esc(r.date || '')} · Driver: ${driver ? esc(driver.name) : '—'} · Stops: ${done}/${r.stops.length} done</div>
+      <div class="route-sub">${esc(r.area || '')} · ${esc(r.date || '')} · Driver: ${driver ? esc(driver.name) : '—'} · Stops: ${done}/${r.stops.length} done${me && me.role === 'owner' && r.tracking_code ? ' · Track: ' + esc(r.tracking_code) : ''}</div>
       ${r.status === 'needs-driver' ? '<div class="tag-red">● NEEDS DRIVER</div>' : ''}
       <div class="route-thumb">📦 Package · ${r.stops.length} stop${r.stops.length === 1 ? '' : 's'}</div>
       <div><span class="badge ${r.status === 'needs-driver' ? 'warn' : isDone ? 'done' : ''}">${esc(r.status)}</span></div>
@@ -124,11 +132,13 @@ function renderRoutes() {
 window.openRoute = async (id) => {
   const r = routes.find((x) => x.id === id);
   if (!r) return;
+  if (liveLocTimer) { clearInterval(liveLocTimer); liveLocTimer = null; }
   const d = $('#routeDetail');
   d.classList.remove('hidden');
   d.innerHTML = `<h3>${esc(r.client)} — ${esc(r.pickup)}</h3>
     <p>${esc(r.area || '')} · ${esc(r.date || '')} · ${esc(r.pay_basis)} · ${esc(r.status)}</p>
     <p>Client pays <b>${money(r.pay.clientPays)}</b> → Driver gets <b>${money(r.pay.driverGets)}</b> → MANNYO keeps <b>${money(r.pay.mannyoKeeps)}</b></p>
+    ${livePanels(r)}
     ${r.stops.map((s) => `<div class="stop"><div class="stop-ico ${esc(s.status)}">${s.status === 'delivered' ? '✓' : s.status === 'picked_up' ? '📦' : s.status === 'failed' ? '✕' : '○'}</div>
       <div class="stop-body"><b>#${s.seq} ${esc(s.address)}</b> — <span class="badge ${s.status === 'delivered' || s.status === 'picked_up' ? 'done' : ''}">${esc(s.status)}</span> ${esc(s.notes || '')}
       <br><a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(s.address)}" target="_blank" rel="noopener">Navigate ↗</a>
@@ -141,6 +151,10 @@ window.openRoute = async (id) => {
     <label>Route status <select id="routeStatus"><option value="needs-driver">needs-driver</option><option value="out">out</option><option value="completed">completed</option></select></label>
     <button onclick="setRouteStatus(${r.id})">Save status</button>` : ''}`;
   const rs = $('#routeStatus'); if (rs) rs.value = r.status;
+  if (me.role === 'owner') {
+    refreshLiveLoc(id);
+    liveLocTimer = setInterval(() => refreshLiveLoc(id), 20000);
+  }
   const sf = $('#stopForm');
   if (sf) sf.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -148,6 +162,86 @@ window.openRoute = async (id) => {
     await loadAll(); openRoute(id);
   });
 };
+// ---------- live tracking (v1.2.0) ----------
+function livePanels(r) {
+  const trackUrl = location.origin + '/track.html?code=' + encodeURIComponent(r.tracking_code || '');
+  if (me.role === 'owner') {
+    return `<div class="card"><h4>Customer tracking</h4>
+      <p>Tracking code: <b>${esc(r.tracking_code || '—')}</b></p>
+      <p><a href="${esc(trackUrl)}" target="_blank" rel="noopener">Open tracking page ↗</a>
+      <button type="button" onclick="copyTrackLink('${esc(r.tracking_code || '')}')">Copy link</button></p>
+      <p class="hint">Share this link with the customer — they can watch the delivery live with no login. It shows stops and the driver's live position only, never pay or driver details.</p>
+      <div id="liveLocBlock">Loading live location…</div></div>`;
+  }
+  if (me.role === 'driver' && r.status === 'out') {
+    const sharing = sharingRouteId === r.id;
+    return `<div class="card"><h4>Live tracking</h4>
+      <p id="shareStatus">${sharing ? 'Sharing your live location for this route.' : 'Location sharing is off. Turn it on while you drive so the customer and the owner can follow this delivery live.'}</p>
+      <button type="button" id="shareBtn" onclick="toggleSharing(${r.id})">${sharing ? '■ Stop sharing my location' : '▶ Start sharing my location'}</button>
+      <p class="hint">Uses your phone's GPS while this page is open. Turn it off when the route is done.</p></div>`;
+  }
+  return '';
+}
+async function refreshLiveLoc(routeId) {
+  const block = $('#liveLocBlock');
+  if (!block) return;
+  try {
+    const { location: loc } = await api('/api/routes/' + routeId + '/location');
+    if (!loc) { block.innerHTML = '<p>No live location yet — the driver has not started sharing.</p>'; return; }
+    const when = new Date(String(loc.updated_at).replace(' ', 'T') + 'Z');
+    const secs = Math.max(0, Math.round((Date.now() - when.getTime()) / 1000));
+    const mapUrl = 'https://www.google.com/maps/search/?api=1&query=' + loc.lat + ',' + loc.lng;
+    block.innerHTML = `<p><b>Driver live position:</b> last update ${secs}s ago${loc.accuracy ? ' · accuracy ±' + Math.round(loc.accuracy) + ' m' : ''} · <a href="${mapUrl}" target="_blank" rel="noopener">View on map ↗</a></p>`;
+  } catch (e) { block.innerHTML = '<p>Could not load live location.</p>'; }
+}
+function toggleSharing(routeId) {
+  if (sharingRouteId === routeId) stopSharing();
+  else startSharing(routeId);
+}
+function startSharing(routeId) {
+  const statusEl = $('#shareStatus'), btn = $('#shareBtn');
+  if (!navigator.geolocation) {
+    if (statusEl) statusEl.textContent = 'Your browser does not support location sharing.';
+    return;
+  }
+  lastSentAt = 0; lastSentPos = null;
+  sharingWatchId = navigator.geolocation.watchPosition(
+    (pos) => {
+      const now = Date.now();
+      const moved = !lastSentPos || Math.abs(pos.coords.latitude - lastSentPos.lat) > 0.0001 || Math.abs(pos.coords.longitude - lastSentPos.lng) > 0.0001;
+      if (now - lastSentAt < 15000 && !moved) return;
+      lastSentAt = now; lastSentPos = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      api('/api/routes/' + routeId + '/location', 'POST', { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy }).catch(() => {});
+      if (statusEl) statusEl.textContent = 'Sharing live location • last sent ' + new Date().toLocaleTimeString();
+      if (btn) btn.textContent = '■ Stop sharing my location';
+    },
+    (err) => {
+      if (statusEl) statusEl.textContent = err.code === 1
+        ? 'Location permission denied — allow location for this site in your browser settings, then try again.'
+        : 'Could not read your location (' + err.message + ').';
+      stopSharing();
+    },
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+  );
+  sharingRouteId = routeId;
+  if (statusEl) statusEl.textContent = 'Sharing live location… waiting for the first GPS fix.';
+  if (btn) btn.textContent = '■ Stop sharing my location';
+}
+function stopSharing() {
+  if (sharingWatchId !== null && navigator.geolocation) navigator.geolocation.clearWatch(sharingWatchId);
+  sharingWatchId = null; sharingRouteId = null; lastSentAt = 0; lastSentPos = null;
+  const statusEl = $('#shareStatus'), btn = $('#shareBtn');
+  if (statusEl) statusEl.textContent = 'Location sharing is off.';
+  if (btn) btn.textContent = '▶ Start sharing my location';
+}
+window.toggleSharing = toggleSharing;
+window.copyTrackLink = (code) => {
+  const url = location.origin + '/track.html?code=' + encodeURIComponent(code);
+  const done = () => alert('Tracking link copied: ' + url);
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(done, () => prompt('Copy this tracking link:', url));
+  else prompt('Copy this tracking link:', url);
+};
+
 window.setStop = async (id, status) => {
   await api('/api/stops/' + id, 'PATCH', { status });
   await loadAll();
