@@ -155,3 +155,30 @@ rates as whole-route totals. MANNYO keeps = client − driver − other.
   the Drivers tab up to date (licence, insurance, registration, background check,
   W-9, signed agreement) and pay drivers per stop / per mile / per route as agreed,
   not by the hour.
+
+## Website bookings (v1.4.0)
+
+The mannyologistics.com website is a separate app, so a customer booking made
+there does not reach this app on its own. The website sends each confirmed
+booking to this app, which turns it into a route on the board with a tracking
+code the customer can follow.
+
+- `POST /api/bookings` with header `x-api-key: <BOOKING_API_KEY>` and a JSON
+  body. Accepts flexible field names (the website's exact payload may vary):
+  `customer_name` (or `client`/`name`, required), `pickup_address` (or
+  `pickup`, required), `dropoff_address` (or `dropoff`/`delivery_address`),
+  `area`, `date`, `service`, `price` (or `total`/`client_rate`),
+  `customer_email`, `customer_phone`, `external_id` (or `booking_id` — the
+  website's booking id, used to ignore duplicate deliveries), and an optional
+  `stops` array of `{address, notes}` for multi-stop bookings.
+- On success it answers `201` with the created route, its `tracking_code`
+  (e.g. `MNY-QJMXY5`) and a `track_url` the website can show the customer.
+  The route starts as `needs-driver` with driver pay 0 — the owner assigns a
+  driver and sets the driver rate in the app.
+- Sending the same `external_id` twice returns the first route with
+  `duplicate: true` instead of creating a second one.
+- Without the key it answers `401`; if `BOOKING_API_KEY` is not set at all it
+  answers `503`. The key must be set on Render (Environment) and in the
+  website's booking code — never put it in chat or in a committed file.
+- `DELETE /api/routes/:id` (owner login required) removes a route and its
+  stops, e.g. to clear a test booking.

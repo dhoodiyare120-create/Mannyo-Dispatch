@@ -164,7 +164,7 @@ function routeWithStops(route) {
 }
 
 // ---------- auth ----------
-app.get('/api/health', (req, res) => res.json({ ok: true, app: 'mannyo-dispatch', version: '1.3.0' }));
+app.get('/api/health', (req, res) => res.json({ ok: true, app: 'mannyo-dispatch', version: '1.4.0' }));
 app.get('/api/auth/setup-needed', (req, res) => {
   const n = db.prepare("SELECT COUNT(*) c FROM users WHERE role='owner'").get().c;
   res.json({ setupNeeded: n === 0 });
@@ -190,6 +190,63 @@ app.post('/api/auth/login', (req, res) => {
   res.json({ user: payload, token: jwt.sign(payload, SECRET, { expiresIn: '7d' }) });
 });
 app.get('/api/auth/me', auth, (req, res) => res.json({ user: req.user }));
+
+// ---------- website bookings (v1.4.0) ----------
+// The mannyologistics.com website sends each confirmed customer booking
+// here so it shows up in the dispatch board as a route with a tracking
+// code. Auth is a shared API key (BOOKING_API_KEY env var), NOT a user
+// login — the website is a separate app with no user account here.
+const BOOKING_API_KEY = process.env.BOOKING_API_KEY || '';
+try { db.exec('ALTER TABLE routes ADD COLUMN source TEXT'); } catch { /* already exists */ }
+try { db.exec('ALTER TABLE routes ADD COLUMN external_id TEXT'); } catch { /* already exists */ }
+try { db.exec('ALTER TABLE routes ADD COLUMN customer_email TEXT'); } catch { /* already exists */ }
+try { db.exec('ALTER TABLE routes ADD COLUMN customer_phone TEXT'); } catch { /* already exists */ }
+try { db.exec('ALTER TABLE routes ADD COLUMN service TEXT'); } catch { /* already exists */ }
+try { db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_routes_external_id ON routes(external_id)'); } catch { /* already exists */ }
+function trackUrl(req, code) {
+  const host = req.get('host') || 'dispatch.mannyologistics.com';
+  const proto = String(host).startsWith('localhost') ? 'http' : 'https';
+  return `${proto}://${host}/track.html?code=${code}`;
+}
+app.post('/api/bookings', (req, res) => {
+  if (!BOOKING_API_KEY) return res.status(503).json({ error: 'Booking intake is not configured' });
+  if ((req.headers['x-api-key'] || '') !== BOOKING_API_KEY) return res.status(401).json({ error: 'Invalid booking API key' });
+  const b = req.body || {};
+  const pick = (...vals) => { for (const v of vals) if (v !== undefined && v !== null && String(v).trim() !== '') return String(v); return ''; };
+  const client = pick(b.customer_name, b.client, b.name);
+  const pickup = pick(b.pickup_address, b.pickup, b.pickupAddress);
+  if (!client || !pickup) return res.status(400).json({ error: 'customer_name and pickup_address are required' });
+  const externalId = pick(b.external_id, b.booking_id, b.bookingId, b.id) || null;
+  if (externalId) {
+    const existing = db.prepare('SELECT * FROM routes WHERE external_id = ?').get(externalId);
+    if (existing) {
+      const route = routeWithStops(existing);
+      return res.json({ route, tracking_code: route.tracking_code, track_url: trackUrl(req, route.tracking_code), duplicate: true });
+    }
+  }
+  const dropoff = pick(b.dropoff_address, b.dropoff, b.delivery_address, b.destination);
+  const area = pick(b.area, b.city);
+  const date = pick(b.date, b.delivery_date, b.scheduled_date) || new Date().toISOString().slice(0, 10);
+  const service = pick(b.service, b.service_type);
+  const price = Number(pick(b.price, b.total, b.client_rate)) || 0;
+  let info = null, code = genTrackingCode();
+  for (let attempt = 0; attempt < 5 && !info; attempt++) {
+    try {
+      info = db.prepare(`INSERT INTO routes (client,pickup,area,date,pay_basis,client_rate,driver_rate,other_cost,miles,driver_id,status,tracking_code,source,external_id,customer_email,customer_phone,service)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(client, pickup, area, date, 'flat', price, 0, 0, 0, null, 'needs-driver', code,
+        'website', externalId, pick(b.customer_email, b.email) || null, pick(b.customer_phone, b.phone) || null, service || null);
+    } catch (e) { code = genTrackingCode(); }
+  }
+  if (!info) return res.status(500).json({ error: 'Could not create booking — please try again' });
+  const routeId = info.lastInsertRowid;
+  const stops = Array.isArray(b.stops) && b.stops.length
+    ? b.stops.map((s, i) => ({ address: pick(s.address), notes: pick(s.notes) || (i === 0 ? 'Pickup' : 'Drop-off') })).filter(s => s.address)
+    : [{ address: pickup, notes: 'Pickup' }].concat(dropoff ? [{ address: dropoff, notes: 'Drop-off' }] : []);
+  let seq = 0;
+  for (const s of stops) db.prepare('INSERT INTO stops (route_id,seq,address,notes) VALUES (?,?,?,?)').run(routeId, ++seq, s.address, s.notes);
+  const route = routeWithStops(db.prepare('SELECT * FROM routes WHERE id = ?').get(routeId));
+  res.status(201).json({ route, tracking_code: route.tracking_code, track_url: trackUrl(req, route.tracking_code) });
+});
 
 // ---------- drivers (owner only for create/update) ----------
 app.get('/api/drivers', auth, (req, res) => {
@@ -270,6 +327,14 @@ app.patch('/api/routes/:id', auth, ownerOnly, (req, res) => {
   const route = db.prepare('SELECT * FROM routes WHERE id = ?').get(req.params.id);
   if (!route) return res.status(404).json({ error: 'Route not found' });
   res.json({ route: routeWithStops(route) });
+});
+app.delete('/api/routes/:id', auth, ownerOnly, (req, res) => {
+  const route = db.prepare('SELECT * FROM routes WHERE id = ?').get(req.params.id);
+  if (!route) return res.status(404).json({ error: 'Route not found' });
+  db.prepare('DELETE FROM stops WHERE route_id = ?').run(req.params.id);
+  db.prepare('DELETE FROM driver_locations WHERE route_id = ?').run(req.params.id);
+  db.prepare('DELETE FROM routes WHERE id = ?').run(req.params.id);
+  res.json({ deleted: true });
 });
 
 // ---------- stops ----------
